@@ -1,0 +1,22 @@
+{
+  "name": "CSE 123 PA2a",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".",
+    "target": "linux"
+  },
+  "privileged": true,
+  "init": true,
+  "remoteUser": "root",
+  "overrideCommand": true,
+  "mounts": [
+    "source=/lib/modules,target=/lib/modules,type=bind,readonly"
+  ],
+  "postCreateCommand": "ln -sfn /project-base tests/project_base",
+  "postStartCommand": "/usr/local/bin/cse123-ensure-kernel-modules && /project-base/boot.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-vscode.cpptools"]
+    }
+  }
+}
