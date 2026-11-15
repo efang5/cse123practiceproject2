@@ -17,7 +17,35 @@
   See the comments in the header file for an idea of what it should look like.
 */
 void sr_arpcache_sweepreqs(struct sr_instance *sr) { 
-    /* Fill this in */
+    struct sr_arpreq *req, *next;
+    time_t now;
+
+    pthread_mutex_lock(&(sr->cache.lock));
+    now = time(NULL);
+
+    req = sr->cache.requests;
+    while (req != NULL) {
+        next = req->next;   /* save first: req may be destroyed below */
+
+        if (difftime(now, req->sent) >= 1.0) {
+            if (req->times_sent >= 5) {
+                /* Gave up: tell every waiting packet's sender */
+                struct sr_packet *p;
+                for (p = req->packets; p != NULL; p = p->next) {
+                    sr_send_icmp_error(sr, p->buf, 3, 1);  /* host unreachable */
+                }
+                sr_arpreq_destroy(&(sr->cache), req);
+            } else {
+                /* Try again */
+                sr_send_arp_request(sr, req->ip, req->packets->iface);
+                req->sent = now;
+                req->times_sent++;
+            }
+        }
+        req = next;
+    }
+
+    pthread_mutex_unlock(&(sr->cache.lock));
 }
 
 /* You should not need to touch the rest of this code. */
