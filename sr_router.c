@@ -15,6 +15,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "sr_if.h"
 #include "sr_rt.h"
@@ -52,8 +53,67 @@ void sr_init(struct sr_instance* sr)
 } /* -- sr_init -- */
 
 /*---------------------------------------------------------------------
- * handle_arp: answer ARP requests for our interface IPs.
- * (ARP replies will be handled in Phase 4.)
+ * Helpers
+ *---------------------------------------------------------------------*/
+
+/* Exact-match routing table lookup (no longest-prefix match) */
+static struct sr_rt *rt_lookup_exact(struct sr_instance *sr, uint32_t dst)
+{
+  struct sr_rt *rt;
+  for (rt = sr->routing_table; rt != NULL; rt = rt->next) {
+    if (rt->dest.s_addr == dst) return rt;
+  }
+  return NULL;
+}
+
+/* Return the router interface that owns this IP (network order), or NULL */
+static struct sr_if *iface_with_ip(struct sr_instance *sr, uint32_t ip)
+{
+  struct sr_if *ifp;
+  for (ifp = sr->if_list; ifp != NULL; ifp = ifp->next) {
+    if (ifp->ip == ip) return ifp;
+  }
+  return NULL;
+}
+
+/* Broadcast "who has target_ip?" out iface_name.
+   Not static: sr_arpcache.c will call this in Phase 4. */
+void sr_send_arp_request(struct sr_instance *sr, uint32_t target_ip,
+                         const char *iface_name)
+{
+  unsigned int out_len;
+  uint8_t *buf;
+  sr_ethernet_hdr_t *eth;
+  sr_arp_hdr_t *req;
+  struct sr_if *iface = sr_get_interface(sr, iface_name);
+  if (!iface) return;
+
+  out_len = sizeof(sr_ethernet_hdr_t) + sizeof(sr_arp_hdr_t);
+  buf = (uint8_t *)malloc(out_len);
+  if (!buf) return;
+  eth = (sr_ethernet_hdr_t *)buf;
+  req = (sr_arp_hdr_t *)(buf + sizeof(sr_ethernet_hdr_t));
+
+  memset(eth->ether_dhost, 0xff, ETHER_ADDR_LEN);        /* broadcast */
+  memcpy(eth->ether_shost, iface->addr, ETHER_ADDR_LEN);
+  eth->ether_type = htons(ethertype_arp);
+
+  req->ar_hrd = htons(arp_hrd_ethernet);
+  req->ar_pro = htons(ethertype_ip);
+  req->ar_hln = ETHER_ADDR_LEN;
+  req->ar_pln = 4;
+  req->ar_op  = htons(arp_op_request);
+  memcpy(req->ar_sha, iface->addr, ETHER_ADDR_LEN);
+  req->ar_sip = iface->ip;
+  memset(req->ar_tha, 0x00, ETHER_ADDR_LEN);              /* unknown */
+  req->ar_tip = target_ip;
+
+  sr_send_packet(sr, buf, out_len, (char *)iface_name);
+  free(buf);
+}
+
+/*---------------------------------------------------------------------
+ * ARP
  *---------------------------------------------------------------------*/
 static void handle_arp(struct sr_instance *sr, uint8_t *packet,
                        unsigned int len, char *interface)
@@ -103,21 +163,33 @@ static void handle_arp(struct sr_instance *sr, uint8_t *packet,
     free(buf);   /* sr_send_packet doesn't free it for us */
   }
   else if (ntohs(arp->ar_op) == arp_op_reply) {
-    /* Phase 4: release packets waiting on this reply */
+    struct sr_arpreq *req;
+    struct sr_packet *p;
+
+    pthread_mutex_lock(&(sr->cache.lock));
+
+    /* Find the outstanding request for the IP that just answered.
+       We do NOT call sr_arpcache_insert: no caching in 2a. */
+    for (req = sr->cache.requests; req != NULL; req = req->next) {
+      if (req->ip == arp->ar_sip) break;
+    }
+
+    if (req) {
+      for (p = req->packets; p != NULL; p = p->next) {
+        sr_ethernet_hdr_t *e = (sr_ethernet_hdr_t *)p->buf;
+        memcpy(e->ether_dhost, arp->ar_sha, ETHER_ADDR_LEN);
+        sr_send_packet(sr, p->buf, p->len, p->iface);
+      }
+      sr_arpreq_destroy(&(sr->cache), req);   /* frees queued packets */
+    }
+
+    pthread_mutex_unlock(&(sr->cache.lock));
   }
 }
 
-/* Return the router interface that owns this IP (network order), or NULL */
-static struct sr_if *iface_with_ip(struct sr_instance *sr, uint32_t ip)
-{
-  struct sr_if *ifp;
-  for (ifp = sr->if_list; ifp != NULL; ifp = ifp->next) {
-    if (ifp->ip == ip) return ifp;
-  }
-  return NULL;
-}
-
-/* Reply to an ICMP echo request that was addressed to the router */
+/*---------------------------------------------------------------------
+ * ICMP echo reply
+ *---------------------------------------------------------------------*/
 static void send_echo_reply(struct sr_instance *sr, uint8_t *packet,
                             unsigned int ip_total_len, char *interface)
 {
@@ -166,6 +238,9 @@ static void send_echo_reply(struct sr_instance *sr, uint8_t *packet,
   free(buf);
 }
 
+/*---------------------------------------------------------------------
+ * IP
+ *---------------------------------------------------------------------*/
 static void handle_ip(struct sr_instance *sr, uint8_t *packet,
                       unsigned int len, char *interface)
 {
@@ -212,7 +287,57 @@ static void handle_ip(struct sr_instance *sr, uint8_t *packet,
     return;   /* anything else addressed to the router is ignored */
   }
 
-  /* --- Not for us: forwarding goes here (Phase 3) --- */
+  /* --- Not for us: forward it --- */
+  {
+    struct sr_rt *rt;
+    struct sr_if *out_if;
+    struct sr_arpreq *req;
+    uint8_t *copy;
+    unsigned int out_len;
+    sr_ethernet_hdr_t *eth;
+    sr_ip_hdr_t *cip;
+
+    if (ip->ip_ttl <= 1) {
+      /* Phase 4: send ICMP time exceeded */
+      return;
+    }
+
+    rt = rt_lookup_exact(sr, ip->ip_dst);
+    if (!rt) {
+      /* Phase 4: send ICMP net unreachable */
+      return;
+    }
+    out_if = sr_get_interface(sr, rt->interface);
+    if (!out_if) return;
+
+    /* Work on a copy; the incoming buffer is only lent to us */
+    out_len = sizeof(sr_ethernet_hdr_t) + ip_total_len;
+    copy = (uint8_t *)malloc(out_len);
+    if (!copy) return;
+    memcpy(copy, packet, out_len);
+    eth = (sr_ethernet_hdr_t *)copy;
+    cip = (sr_ip_hdr_t *)(copy + sizeof(sr_ethernet_hdr_t));
+
+    cip->ip_ttl--;
+    cip->ip_sum = 0;
+    cip->ip_sum = cksum(cip, hl);
+
+    /* Source MAC is known now; destination MAC is filled on ARP reply */
+    memcpy(eth->ether_shost, out_if->addr, ETHER_ADDR_LEN);
+
+    pthread_mutex_lock(&(sr->cache.lock));
+    req = sr_arpcache_queuereq(&(sr->cache), rt->gw.s_addr,
+                               copy, out_len, rt->interface);
+    if (req && req->times_sent == 0) {
+      /* New request: ask right away instead of waiting for the sweep */
+      sr_send_arp_request(sr, rt->gw.s_addr, rt->interface);
+      req->sent = time(NULL);
+      req->times_sent = 1;
+    }
+    pthread_mutex_unlock(&(sr->cache.lock));
+
+    free(copy);   /* queuereq made its own copy */
+  }
 }
 
 /*---------------------------------------------------------------------
