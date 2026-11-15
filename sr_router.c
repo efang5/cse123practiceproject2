@@ -13,7 +13,8 @@
 
 #include <stdio.h>
 #include <assert.h>
-
+#include <stdlib.h>
+#include <string.h>
 
 #include "sr_if.h"
 #include "sr_rt.h"
@@ -51,6 +52,170 @@ void sr_init(struct sr_instance* sr)
 } /* -- sr_init -- */
 
 /*---------------------------------------------------------------------
+ * handle_arp: answer ARP requests for our interface IPs.
+ * (ARP replies will be handled in Phase 4.)
+ *---------------------------------------------------------------------*/
+static void handle_arp(struct sr_instance *sr, uint8_t *packet,
+                       unsigned int len, char *interface)
+{
+  sr_arp_hdr_t *arp;
+  struct sr_if *iface;
+
+  /* Frame must hold an Ethernet header plus an ARP header */
+  if (len < sizeof(sr_ethernet_hdr_t) + sizeof(sr_arp_hdr_t)) return;
+
+  arp = (sr_arp_hdr_t *)(packet + sizeof(sr_ethernet_hdr_t));
+  iface = sr_get_interface(sr, interface);
+  if (!iface) return;
+
+  if (ntohs(arp->ar_op) == arp_op_request) {
+    unsigned int out_len;
+    uint8_t *buf;
+    sr_ethernet_hdr_t *eth;
+    sr_arp_hdr_t *rep;
+
+    /* Only answer if they're asking for THIS interface's IP */
+    if (arp->ar_tip != iface->ip) return;
+
+    out_len = sizeof(sr_ethernet_hdr_t) + sizeof(sr_arp_hdr_t);
+    buf = (uint8_t *)malloc(out_len);
+    if (!buf) return;
+    eth = (sr_ethernet_hdr_t *)buf;
+    rep = (sr_arp_hdr_t *)(buf + sizeof(sr_ethernet_hdr_t));
+
+    /* Ethernet: send straight back to whoever asked */
+    memcpy(eth->ether_dhost, arp->ar_sha, ETHER_ADDR_LEN);
+    memcpy(eth->ether_shost, iface->addr, ETHER_ADDR_LEN);
+    eth->ether_type = htons(ethertype_arp);
+
+    /* ARP reply: "I'm iface->ip, my MAC is iface->addr" */
+    rep->ar_hrd = htons(arp_hrd_ethernet);
+    rep->ar_pro = htons(ethertype_ip);
+    rep->ar_hln = ETHER_ADDR_LEN;
+    rep->ar_pln = 4;
+    rep->ar_op  = htons(arp_op_reply);
+    memcpy(rep->ar_sha, iface->addr, ETHER_ADDR_LEN);
+    rep->ar_sip = iface->ip;
+    memcpy(rep->ar_tha, arp->ar_sha, ETHER_ADDR_LEN);
+    rep->ar_tip = arp->ar_sip;
+
+    sr_send_packet(sr, buf, out_len, interface);
+    free(buf);   /* sr_send_packet doesn't free it for us */
+  }
+  else if (ntohs(arp->ar_op) == arp_op_reply) {
+    /* Phase 4: release packets waiting on this reply */
+  }
+}
+
+/* Return the router interface that owns this IP (network order), or NULL */
+static struct sr_if *iface_with_ip(struct sr_instance *sr, uint32_t ip)
+{
+  struct sr_if *ifp;
+  for (ifp = sr->if_list; ifp != NULL; ifp = ifp->next) {
+    if (ifp->ip == ip) return ifp;
+  }
+  return NULL;
+}
+
+/* Reply to an ICMP echo request that was addressed to the router */
+static void send_echo_reply(struct sr_instance *sr, uint8_t *packet,
+                            unsigned int ip_total_len, char *interface)
+{
+  unsigned int out_len, hl;
+  uint8_t *buf;
+  sr_ethernet_hdr_t *eth;
+  sr_ip_hdr_t *ip;
+  sr_icmp_hdr_t *icmp;
+  struct sr_if *iface;
+  uint32_t tmp_ip;
+
+  iface = sr_get_interface(sr, interface);
+  if (!iface) return;
+
+  /* Copy the whole request, then turn it around in place.
+     This keeps the full echo data field exactly as it came in. */
+  out_len = sizeof(sr_ethernet_hdr_t) + ip_total_len;
+  buf = (uint8_t *)malloc(out_len);
+  if (!buf) return;
+  memcpy(buf, packet, out_len);
+
+  eth  = (sr_ethernet_hdr_t *)buf;
+  ip   = (sr_ip_hdr_t *)(buf + sizeof(sr_ethernet_hdr_t));
+  hl   = ip->ip_hl * 4;
+  icmp = (sr_icmp_hdr_t *)((uint8_t *)ip + hl);
+
+  /* Ethernet: back to the sender, from our interface */
+  memcpy(eth->ether_dhost, eth->ether_shost, ETHER_ADDR_LEN);
+  memcpy(eth->ether_shost, iface->addr, ETHER_ADDR_LEN);
+
+  /* IP: swap source and destination, fresh TTL, new checksum */
+  tmp_ip     = ip->ip_src;
+  ip->ip_src = ip->ip_dst;   /* the router IP they pinged */
+  ip->ip_dst = tmp_ip;
+  ip->ip_ttl = 64;
+  ip->ip_sum = 0;
+  ip->ip_sum = cksum(ip, hl);
+
+  /* ICMP: type 0 (echo reply), checksum over header + data */
+  icmp->icmp_type = 0;
+  icmp->icmp_code = 0;
+  icmp->icmp_sum  = 0;
+  icmp->icmp_sum  = cksum(icmp, ip_total_len - hl);
+
+  sr_send_packet(sr, buf, out_len, interface);
+  free(buf);
+}
+
+static void handle_ip(struct sr_instance *sr, uint8_t *packet,
+                      unsigned int len, char *interface)
+{
+  sr_ip_hdr_t *ip;
+  unsigned int hl, ip_total_len;
+  uint16_t saved_sum, computed_sum;
+
+  /* --- Sanity checks --- */
+  if (len < sizeof(sr_ethernet_hdr_t) + sizeof(sr_ip_hdr_t)) return;
+  ip = (sr_ip_hdr_t *)(packet + sizeof(sr_ethernet_hdr_t));
+
+  hl = ip->ip_hl * 4;
+  if (hl < sizeof(sr_ip_hdr_t)) return;
+  ip_total_len = ntohs(ip->ip_len);
+  if (ip_total_len < hl) return;
+  if (len < sizeof(sr_ethernet_hdr_t) + ip_total_len) return;
+
+  /* IP checksum covers the header only */
+  saved_sum  = ip->ip_sum;
+  ip->ip_sum = 0;
+  computed_sum = cksum(ip, hl);
+  ip->ip_sum = saved_sum;          /* restore: we don't own this buffer */
+  if (computed_sum != saved_sum) return;
+
+  /* --- Is it for us? --- */
+  if (iface_with_ip(sr, ip->ip_dst) != NULL) {
+    if (ip->ip_p == ip_protocol_icmp) {
+      sr_icmp_hdr_t *icmp;
+      unsigned int icmp_len = ip_total_len - hl;
+      if (icmp_len < sizeof(sr_icmp_hdr_t)) return;
+      icmp = (sr_icmp_hdr_t *)((uint8_t *)ip + hl);
+
+      /* ICMP checksum covers header + data */
+      saved_sum = icmp->icmp_sum;
+      icmp->icmp_sum = 0;
+      computed_sum = cksum(icmp, icmp_len);
+      icmp->icmp_sum = saved_sum;
+      if (computed_sum != saved_sum) return;
+
+      if (icmp->icmp_type == 8 && icmp->icmp_code == 0) {
+        send_echo_reply(sr, packet, ip_total_len, interface);
+      }
+    }
+    return;   /* anything else addressed to the router is ignored */
+  }
+
+  /* --- Not for us: forwarding goes here (Phase 3) --- */
+}
+
+/*---------------------------------------------------------------------
  * Method: sr_handlepacket(uint8_t* p,char* interface)
  * Scope:  Global
  *
@@ -71,6 +236,8 @@ void sr_handlepacket(struct sr_instance* sr,
         unsigned int len,
         char* interface/* lent */)
 {
+  uint16_t type;
+
   /* REQUIRES */
   assert(sr);
   assert(packet);
@@ -78,7 +245,13 @@ void sr_handlepacket(struct sr_instance* sr,
 
   printf("*** -> Received packet of length %d \n",len);
 
-  /* fill in code here */
+  if (len < sizeof(sr_ethernet_hdr_t)) return;
+
+  type = ethertype(packet);
+  if (type == ethertype_arp) {
+    handle_arp(sr, packet, len, interface);
+  } else if (type == ethertype_ip) {
+    handle_ip(sr, packet, len, interface);
+  }
 
 }/* end sr_ForwardPacket */
-
