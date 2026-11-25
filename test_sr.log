@@ -1,0 +1,28 @@
+Using VNS sr stub code revised 2009-10-14 (rev 0.20)
+Loading routing table from server, clear local routing table.
+Loading routing table
+---------------------------------------------
+Destination	Gateway		Mask	Iface
+192.168.2.2		192.168.2.2	255.255.255.255	eth1
+172.64.3.10		172.64.3.10	255.255.255.255	eth2
+10.0.1.100		10.0.1.100	255.255.255.255	eth3
+---------------------------------------------
+Client root connecting to Server localhost:8888
+Requesting topology 0
+successfully authenticated as root
+Loading routing table from server, clear local routing table.
+Loading routing table
+---------------------------------------------
+Destination	Gateway		Mask	Iface
+192.168.2.2		192.168.2.2	255.255.255.255	eth1
+172.64.3.10		172.64.3.10	255.255.255.255	eth2
+10.0.1.100		10.0.1.100	255.255.255.255	eth3
+---------------------------------------------
+Router interfaces:
+eth3	HWaddr76:2e:ac:af:74:c8
+	inet addr 10.0.1.1
+eth2	HWaddr52:e4:f0:3f:23:7c
+	inet addr 172.64.3.1
+eth1	HWaddr0a:34:6c:44:56:71
+	inet addr 192.168.2.1
+ <-- Ready to process packets --> 

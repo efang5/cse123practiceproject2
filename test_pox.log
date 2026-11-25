@@ -1,0 +1,14 @@
+POX 0.6.0 (fangtooth) / Copyright 2011-2018 James McCauley, et al.
+DEBUG:ofhandler:*** ofhandler: Successfully loaded ip settings for hosts
+ {'server1': '192.168.2.2', 'sw0-eth3': '10.0.1.1', 'sw0-eth1': '192.168.2.1', 'sw0-eth2': '172.64.3.1', 'client': '10.0.1.100', 'server2': '172.64.3.10'}
+
+INFO:srhandler:created server
+DEBUG:srhandler:SRServerListener listening on 8888
+DEBUG:core:POX 0.6.0 (fangtooth) going up...
+DEBUG:core:Running on CPython (2.7.18/Dec 9 2024 19:35:20)
+DEBUG:core:Platform is Linux-6.8.0-1070-azure-x86_64-with-Ubuntu-20.04-focal
+INFO:core:POX 0.6.0 (fangtooth) is up.
+DEBUG:openflow.of_01:Listening on 0.0.0.0:6653
+INFO:openflow.of_01:[0a-1f-41-ad-e5-4b 2] connected
+DEBUG:ofhandler:Connection [0a-1f-41-ad-e5-4b 2]
+DEBUG:srhandler:SRServerListener catch RouterInfo even, info={'eth3': ('10.0.1.1', '76:2e:ac:af:74:c8', '10Gbps', 3), 'eth2': ('172.64.3.1', '52:e4:f0:3f:23:7c', '10Gbps', 2), 'eth1': ('192.168.2.1', '0a:34:6c:44:56:71', '10Gbps', 1)}, rtable=[('10.0.1.100', '10.0.1.100', '255.255.255.255', 'eth3'), ('192.168.2.2', '192.168.2.2', '255.255.255.255', 'eth1'), ('172.64.3.10', '172.64.3.10', '255.255.255.255', 'eth2')]
