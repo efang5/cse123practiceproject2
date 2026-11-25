@@ -16,26 +16,31 @@ from sys import exit
 import os.path
 from subprocess import Popen, STDOUT, PIPE
 
-IPBASE = '10.3.0.0/16'
-ROOTIP = '10.3.0.100/16'
+IPBASE = '192.168.0.0/16'
 IPCONFIG_FILE = './IP_CONFIG'
 IP_SETTING={}
 
 class CS144Topo( Topo ):
-    "CS 144 Lab 3 Topology"
-    
+    "CS 144 Lab 4 Topology"
     def __init__( self, *args, **kwargs ):
         Topo.__init__( self, *args, **kwargs )
-        server1 = self.addHost( 'server1' )
-        server2 = self.addHost( 'server2' )
-        router = self.addSwitch( 'sw0' )
-        client = self.addHost('client')
-        for h in server1, server2, client:
-            self.addLink( h, router )
-
+        self.num_routers = 4
+        self.clients = []
+        self.routers = []
+        self.clients.append(self.addHost('client'))
+        self.clients.append(self.addHost('server1'))
+        self.clients.append(self.addHost('server2'))
+        for i in range(0, self.num_routers):
+            self.routers.append(self.addSwitch('sw{}'.format(i + 1)))
+        self.addLink(self.clients[0], self.routers[1])
+        self.addLink(self.clients[1], self.routers[2])
+        self.addLink(self.clients[2], self.routers[3])
+        self.addLink(self.routers[1], self.routers[0])
+        self.addLink(self.routers[2], self.routers[0])
+        self.addLink(self.routers[3], self.routers[0])
 
 class CS144Controller( Controller ):
-    "Controller for CS144 Multiple IP Bridge"
+    "Controller for CS144 PA4"
 
     def __init__( self, name, inNamespace=False, command='controller',
                  cargs='-v ptcp:%d', cdir=None, ip="127.0.0.1",
@@ -96,16 +101,20 @@ def stophttp():
 def set_default_route(host):
     info('*** setting default gateway of host %s\n' % host.name)
     if(host.name == 'server1'):
-        routerip = IP_SETTING['sw0-eth1']
+        routerip = IP_SETTING['sw3-eth1']
     elif(host.name == 'server2'):
-        routerip = IP_SETTING['sw0-eth2']
+        routerip = IP_SETTING['sw4-eth1']
     elif(host.name == 'client'):
-        routerip = IP_SETTING['sw0-eth3']
+        routerip = IP_SETTING['sw2-eth1']
     print(host.name, routerip)
     host.cmd('route add %s/32 dev %s-eth0' % (routerip, host.name))
     host.cmd('route add default gw %s dev %s-eth0' % (routerip, host.name))
-    ips = IP_SETTING[host.name].split(".") 
-    host.cmd('route del -net %s.0.0.0/8 dev %s-eth0' % (ips[0], host.name))
+    if host.name == 'client':
+        host.cmd('route del -net 192.168.1.0/24 dev %s-eth0' % (host.name))
+    elif host.name == 'server1':
+        host.cmd('route del -net 192.168.2.0/28 dev %s-eth0' % (host.name))
+    elif host.name == 'server2':
+        host.cmd('route del -net 192.168.3.0/28 dev %s-eth0' % (host.name))
 
 def get_ip_setting():
     try:
@@ -128,25 +137,15 @@ def cs144net():
     info( '*** Creating network\n' )
     net = Mininet( topo=topo, controller=RemoteController, ipBase=IPBASE )
     net.start()
-    server1, server2, client, router = net.get( 'server1', 'server2', 'client', 'sw0')
+    server1, server2, client = net.get( 'server1', 'server2', 'client')
     s1intf = server1.defaultIntf()
-    s1intf.setIP('%s/8' % IP_SETTING['server1'])
+    s1intf.setIP('%s/28' % IP_SETTING['server1'])
     s2intf = server2.defaultIntf()
-    s2intf.setIP('%s/8' % IP_SETTING['server2'])
+    s2intf.setIP('%s/28' % IP_SETTING['server2'])
     clintf = client.defaultIntf()
-    clintf.setIP('%s/8' % IP_SETTING['client'])
-
-
+    clintf.setIP('%s/24' % IP_SETTING['client'])
     for host in server1, server2, client:
         set_default_route(host)
-        host.cmd("sysctl -w net.ipv6.conf.all.disable_ipv6=1")
-        host.cmd("sysctl -w net.ipv6.conf.default.disable_ipv6=1")
-        host.cmd("sysctl -w net.ipv6.conf.lo.disable_ipv6=1")
-    for sw in net.switches:
-        sw.cmd("sysctl -w net.ipv6.conf.all.disable_ipv6=1")
-        sw.cmd("sysctl -w net.ipv6.conf.default.disable_ipv6=1")
-        sw.cmd("sysctl -w net.ipv6.conf.lo.disable_ipv6=1")
-
     starthttp( server1 )
     starthttp( server2 )
     CLI( net )
