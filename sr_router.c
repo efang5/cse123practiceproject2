@@ -56,23 +56,14 @@ void sr_init(struct sr_instance* sr)
  * Helpers
  *---------------------------------------------------------------------*/
 
-/* Longest prefix match: among entries whose network matches dst,
-   return the one with the longest (largest) mask. */
-static struct sr_rt *rt_lookup_lpm(struct sr_instance *sr, uint32_t dst)
+/* Exact-match routing table lookup (no longest-prefix match) */
+static struct sr_rt *rt_lookup_exact(struct sr_instance *sr, uint32_t dst)
 {
-  struct sr_rt *rt, *best = NULL;
-  uint32_t best_mask = 0;
-
+  struct sr_rt *rt;
   for (rt = sr->routing_table; rt != NULL; rt = rt->next) {
-    uint32_t mask = rt->mask.s_addr;
-    if ((dst & mask) == (rt->dest.s_addr & mask)) {
-      if (best == NULL || ntohl(mask) > best_mask) {
-        best = rt;
-        best_mask = ntohl(mask);
-      }
-    }
+    if (rt->dest.s_addr == dst) return rt;
   }
-  return best;
+  return NULL;
 }
 
 /* Return the router interface that owns this IP (network order), or NULL */
@@ -127,19 +118,7 @@ static void queue_for_next_hop(struct sr_instance *sr, uint8_t *frame,
                                unsigned int len, struct sr_rt *rt)
 {
   struct sr_arpreq *req;
-  struct sr_arpentry *entry;
 
-  /* Cache hit: we already know the next hop's MAC, send now */
-  entry = sr_arpcache_lookup(&(sr->cache), rt->gw.s_addr);
-  if (entry) {
-    sr_ethernet_hdr_t *eth = (sr_ethernet_hdr_t *)frame;
-    memcpy(eth->ether_dhost, entry->mac, ETHER_ADDR_LEN);
-    sr_send_packet(sr, frame, len, rt->interface);
-    free(entry);
-    return;
-  }
-
-  /* Cache miss: existing code below stays exactly the same */
   pthread_mutex_lock(&(sr->cache.lock));
   req = sr_arpcache_queuereq(&(sr->cache), rt->gw.s_addr,
                              frame, len, rt->interface);
@@ -178,7 +157,7 @@ void sr_send_icmp_error(struct sr_instance *sr, uint8_t *orig_frame,
   }
 
   /* How do we get back to the original sender? */
-  rt = rt_lookup_lpm(sr, oip->ip_src);
+  rt = rt_lookup_exact(sr, oip->ip_src);
   if (!rt) return;
   out_if = sr_get_interface(sr, rt->interface);
   if (!out_if) return;
@@ -279,9 +258,11 @@ static void handle_arp(struct sr_instance *sr, uint8_t *packet,
 
     pthread_mutex_lock(&(sr->cache.lock));
 
-    /* Save IP->MAC in the cache. If packets were waiting on this IP,
-       insert unlinks that request from the queue and returns it. */
-    req = sr_arpcache_insert(&(sr->cache), arp->ar_sha, arp->ar_sip);
+    /* Find the outstanding request for the IP that just answered.
+       We do NOT call sr_arpcache_insert: no caching in 2a. */
+    for (req = sr->cache.requests; req != NULL; req = req->next) {
+      if (req->ip == arp->ar_sip) break;
+    }
 
     if (req) {
       for (p = req->packets; p != NULL; p = p->next) {
@@ -393,9 +374,6 @@ static void handle_ip(struct sr_instance *sr, uint8_t *packet,
         send_echo_reply(sr, packet, ip_total_len, interface);
       }
     }
-    else if (ip->ip_p == 6 || ip->ip_p == 17) {   /* TCP or UDP */
-      sr_send_icmp_error(sr, packet, 3, 3);       /* port unreachable */
-    }
     return;   /* anything else addressed to the router is ignored */
   }
 
@@ -413,7 +391,7 @@ static void handle_ip(struct sr_instance *sr, uint8_t *packet,
       return;
     }
 
-    rt = rt_lookup_lpm(sr, ip->ip_dst);
+    rt = rt_lookup_exact(sr, ip->ip_dst);
     if (!rt) {
       sr_send_icmp_error(sr, packet, 3, 0);    /* net unreachable */
       return;
