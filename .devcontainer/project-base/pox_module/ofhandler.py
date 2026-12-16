@@ -42,22 +42,23 @@ import sys
 
 log = core.getLogger()
 FLOOD_DELAY = 5
+#default location /home/ubuntu/cse123-p2/IP_CONFIG
 IPCONFIG_FILE = './IP_CONFIG'
 IP_SETTING={}
-RTABLE = {}
-ROUTER_IP_DICT = {}
-NUM_SW = 4
+RTABLE = []
+ROUTER_IP={}
 
 #Topology is fixed 
+#sw0-eth1:server1-eth0 sw0-eth2:server2-eth0 sw0-eth3:client
 
 class RouterInfo(Event):
   '''Event to raise upon the information about an openflow router is ready'''
 
-  def __init__(self, info, rtable, vhost):
+  def __init__(self, info, rtable):
     Event.__init__(self)
     self.info = info
     self.rtable = rtable
-    self.vhost = vhost
+
 
 class OFHandler (EventMixin):
   def __init__ (self, connection, transparent):
@@ -65,42 +66,34 @@ class OFHandler (EventMixin):
     self.connection = connection
     self.transparent = transparent
     self.sw_info = {}
-    self.vhost_id = ''
     self.connection.send(of.ofp_set_config(miss_send_len = 65535))
     for port in connection.features.ports:
         intf_name = port.name.split('-')
         if(len(intf_name) < 2):
           continue
         else:
-          self.vhost_id = intf_name[0]
           intf_name = intf_name[1]
-        if self.vhost_id not in self.sw_info:
-          self.sw_info[self.vhost_id] = {}
-        self.sw_info[self.vhost_id][intf_name] = (ROUTER_IP_DICT[self.vhost_id][intf_name], port.hw_addr.toStr(), '10Gbps', port.port_no)
-        # print(self.sw_info[self.vhost_id][intf_name])
+        if intf_name in ROUTER_IP.keys():
+          self.sw_info[intf_name] = (ROUTER_IP[intf_name], port.hw_addr.toStr(), '10Gbps', port.port_no)
     self.rtable = RTABLE
     # We want to hear Openflow PacketIn messages, so we listen
     self.listenTo(connection)
-    self.listenTo(core.cs123_srhandler)
-    core.cs123_ofhandler.raiseEvent(RouterInfo(self.sw_info[self.vhost_id], self.rtable[self.vhost_id], self.vhost_id))
+    self.listenTo(core.cs144_srhandler)
+    core.cs144_ofhandler.raiseEvent(RouterInfo(self.sw_info, self.rtable))
 
   def _handle_PacketIn (self, event):
     """
     Handles packet in messages from the switch to implement above algorithm.
     """
     pkt = event.parse()
-    vhost = "sw%s" % event.dpid
     raw_packet = pkt.raw
-    core.cs123_ofhandler.raiseEvent(SRPacketIn(raw_packet, event.port, vhost))
-    # msg = of.ofp_packet_out()
-    # msg.buffer_id = event.ofp.buffer_id
-    # msg.in_port = event.port
-    # self.connection.send(msg)
+    core.cs144_ofhandler.raiseEvent(SRPacketIn(raw_packet, event.port))
+    msg = of.ofp_packet_out()
+    msg.buffer_id = event.ofp.buffer_id
+    msg.in_port = event.port
+    self.connection.send(msg)
 
   def _handle_SRPacketOut(self, event):
-    if self.vhost_id != event.vhost:
-      return
-    # log.debug("SRPacketOut event, port=%d, pkt=%s, vhost=%s" % (event.port, ethernet(raw=event.pkt), event.vhost))
     msg = of.ofp_packet_out()
     new_packet = event.pkt
     msg.actions.append(of.ofp_action_output(port=event.port))
@@ -112,13 +105,12 @@ class OFHandler (EventMixin):
 class SRPacketIn(Event):
   '''Event to raise upon a receive a packet_in from openflow'''
 
-  def __init__(self, packet, port, vhost):
+  def __init__(self, packet, port):
     Event.__init__(self)
     self.pkt = packet
     self.port = port
-    self.vhost = vhost
 
-class cs123_ofhandler (EventMixin):
+class cs144_ofhandler (EventMixin):
   """
   Waits for OpenFlow switches to connect and makes them learning switches.
   """
@@ -132,6 +124,8 @@ class cs123_ofhandler (EventMixin):
   def _handle_ConnectionUp (self, event):
     log.debug("Connection %s" % (event.connection,))
     OFHandler(event.connection, self.transparent)
+
+
 
 def get_ip_setting():
   if (not os.path.isfile(IPCONFIG_FILE)):
@@ -147,38 +141,22 @@ def get_ip_setting():
     #print name, ip
     IP_SETTING[name] = ip
 
-  for i in range(0, NUM_SW):
-    sw = 'sw{}'.format(i + 1)
-    rtable = 'rtable{}'.format(i + 1)
-    RTABLE[sw] = []
-    with open(rtable) as f:
-      rows = f.read().strip().splitlines()
-      for row in rows:
-        entry = tuple(row.split())
-        RTABLE[sw].append(entry)
-      f.close()
+  RTABLE.append( ('%s' % IP_SETTING['client'], '%s' % IP_SETTING['client'], '255.255.255.255', 'eth3') )
+  RTABLE.append( ('%s' % IP_SETTING['server1'], '%s' % IP_SETTING['server1'], '255.255.255.255', 'eth1') )
+  RTABLE.append( ('%s' % IP_SETTING['server2'], '%s' % IP_SETTING['server2'], '255.255.255.255', 'eth2') )
 
-  # print(RTABLE)
-  
-  for node in IP_SETTING:
-    ip = IP_SETTING[node]
-    if 'sw' not in node:
-      continue
-    sw = node.split('-')[0]
-    iface = node.split('-')[1]
-    if sw not in ROUTER_IP_DICT:
-      ROUTER_IP_DICT[sw] = {}
-    ROUTER_IP_DICT[sw][iface] = ip
 
-  # print(ROUTER_IP_DICT)
-
+  ROUTER_IP['eth1'] = '%s' % IP_SETTING['sw0-eth1']
+  ROUTER_IP['eth2'] = '%s' % IP_SETTING['sw0-eth2']
+  ROUTER_IP['eth3'] = '%s' % IP_SETTING['sw0-eth3']
   return 0
+
 
 def launch (transparent=False):
   """
   Starts an Simple Router Topology
   """    
-  core.registerNew(cs123_ofhandler, str_to_bool(transparent))
+  core.registerNew(cs144_ofhandler, str_to_bool(transparent))
   
   r = get_ip_setting()
   if r == -1:

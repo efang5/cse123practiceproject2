@@ -6,21 +6,19 @@ class TestICMP(CSE123TestBase):
 
     def setUp(self):
         # debug enables captured packet printing
-        self.setUpEnvironment(build=True, debug=False, manual_sr=False)
+        self.setUpEnvironment(rtable='rtable', build=True, debug=False, manual_sr=False)
         # Any other initialization goes here
 
     def tearDown(self):
         self.tearDownEnvironment()
         # Any other cleanup goes here
 
-    @grade(weight=4)
     def test_icmp_cmd(self):
         output = self.client["m"].cmd(f"ping -c 1 {self.server1['ip']}")
         self.assertTrue("1 packets received" in output, msg="ICMP request failed between client and server1")
         output = self.client["m"].cmd(f"ping -c 1 {self.server2['ip']}")
         self.assertTrue("1 packets received" in output, msg="ICMP request failed between client and server2")
 
-    @grade(weight=2)
     def test_icmp_custom_packet(self):
         # Test ICMP server 1
         self.clearPcapBuffers()
