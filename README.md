@@ -2,11 +2,11 @@
 
 ## Info
 
-Name: Ethan Fang
+Name: John Doe
 
-PID: A17840169
+PID: A00000000
 
-Email: e1fang@ucsd.edu
+Email: jdoe@ucsd.edu
 
 ## Description and Overview
 Describe in brief what files you changed and what they should do.

@@ -127,30 +127,6 @@ struct sr_ip_hdr
   } __attribute__ ((packed)) ;
 typedef struct sr_ip_hdr sr_ip_hdr_t;
 
-/* ICMP header (used for echo request/reply: type, code, checksum,
-   then the id/sequence/data follow and we leave them untouched) */
-struct sr_icmp_hdr {
-  uint8_t  icmp_type;
-  uint8_t  icmp_code;
-  uint16_t icmp_sum;
-} __attribute__ ((packed)) ;
-typedef struct sr_icmp_hdr sr_icmp_hdr_t;
-
-/* ICMP type 3 / type 11 error header: carries the original
-   IP header + first 8 bytes of its payload */
-#ifndef ICMP_DATA_SIZE
-#define ICMP_DATA_SIZE 28
-#endif
-struct sr_icmp_t3_hdr {
-  uint8_t  icmp_type;
-  uint8_t  icmp_code;
-  uint16_t icmp_sum;
-  uint16_t unused;
-  uint16_t next_mtu;
-  uint8_t  data[ICMP_DATA_SIZE];
-} __attribute__ ((packed)) ;
-typedef struct sr_icmp_t3_hdr sr_icmp_t3_hdr_t;
-
 /* 
  *  Ethernet packet header prototype.  Too many O/S's define this differently.
  *  Easy enough to solve that and define it here.
