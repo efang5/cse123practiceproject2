@@ -76,7 +76,8 @@ static struct sr_if *iface_with_ip(struct sr_instance *sr, uint32_t ip)
   return NULL;
 }
 
-/* Broadcast "who has target_ip?" out iface_name. */
+/* Broadcast "who has target_ip?" out iface_name.
+   Not static: sr_arpcache.c will call this in Phase 4. */
 void sr_send_arp_request(struct sr_instance *sr, uint32_t target_ip,
                          const char *iface_name)
 {
@@ -108,97 +109,6 @@ void sr_send_arp_request(struct sr_instance *sr, uint32_t target_ip,
   req->ar_tip = target_ip;
 
   sr_send_packet(sr, buf, out_len, (char *)iface_name);
-  free(buf);
-}
-
-/* Put a fully built frame (dest MAC still unknown) on the ARP queue
-   for rt's next hop. Sends an ARP request if none is outstanding.
-   queuereq copies the frame, so the caller still frees its buffer. */
-static void queue_for_next_hop(struct sr_instance *sr, uint8_t *frame,
-                               unsigned int len, struct sr_rt *rt)
-{
-  struct sr_arpreq *req;
-
-  pthread_mutex_lock(&(sr->cache.lock));
-  req = sr_arpcache_queuereq(&(sr->cache), rt->gw.s_addr,
-                             frame, len, rt->interface);
-  if (req && req->times_sent == 0) {
-    /* New request: ask right away instead of waiting for the sweep */
-    sr_send_arp_request(sr, rt->gw.s_addr, rt->interface);
-    req->sent = time(NULL);
-    req->times_sent = 1;
-  }
-  pthread_mutex_unlock(&(sr->cache.lock));
-}
-
-/* Send an ICMP error (type 3 or 11) back to the source of orig_frame.
-   orig_frame is a full Ethernet frame containing the offending IP packet.
-   Not static: sr_arpcache.c calls this for host unreachable. */
-void sr_send_icmp_error(struct sr_instance *sr, uint8_t *orig_frame,
-                        uint8_t type, uint8_t code)
-{
-  sr_ip_hdr_t *oip;
-  unsigned int ohl, olen, copy_len, out_len;
-  struct sr_rt *rt;
-  struct sr_if *out_if;
-  uint8_t *buf;
-  sr_ethernet_hdr_t *eth;
-  sr_ip_hdr_t *ip;
-  sr_icmp_t3_hdr_t *icmp;
-
-  oip  = (sr_ip_hdr_t *)(orig_frame + sizeof(sr_ethernet_hdr_t));
-  ohl  = oip->ip_hl * 4;
-  olen = ntohs(oip->ip_len);
-
-  /* Never send an ICMP error about an ICMP error (only echo is OK) */
-  if (oip->ip_p == ip_protocol_icmp && olen >= ohl + sizeof(sr_icmp_hdr_t)) {
-    sr_icmp_hdr_t *oicmp = (sr_icmp_hdr_t *)((uint8_t *)oip + ohl);
-    if (oicmp->icmp_type != 8 && oicmp->icmp_type != 0) return;
-  }
-
-  /* How do we get back to the original sender? */
-  rt = rt_lookup_exact(sr, oip->ip_src);
-  if (!rt) return;
-  out_if = sr_get_interface(sr, rt->interface);
-  if (!out_if) return;
-
-  out_len = sizeof(sr_ethernet_hdr_t) + sizeof(sr_ip_hdr_t)
-          + sizeof(sr_icmp_t3_hdr_t);
-  buf = (uint8_t *)calloc(1, out_len);
-  if (!buf) return;
-  eth  = (sr_ethernet_hdr_t *)buf;
-  ip   = (sr_ip_hdr_t *)(buf + sizeof(sr_ethernet_hdr_t));
-  icmp = (sr_icmp_t3_hdr_t *)((uint8_t *)ip + sizeof(sr_ip_hdr_t));
-
-  /* Ethernet: dest MAC filled in when the ARP reply arrives */
-  memcpy(eth->ether_shost, out_if->addr, ETHER_ADDR_LEN);
-  eth->ether_type = htons(ethertype_ip);
-
-  /* New IP header from the router to the original sender */
-  ip->ip_v   = 4;
-  ip->ip_hl  = 5;
-  ip->ip_tos = 0;
-  ip->ip_len = htons(sizeof(sr_ip_hdr_t) + sizeof(sr_icmp_t3_hdr_t));
-  ip->ip_id  = 0;
-  ip->ip_off = 0;
-  ip->ip_ttl = 64;
-  ip->ip_p   = ip_protocol_icmp;
-  ip->ip_src = out_if->ip;
-  ip->ip_dst = oip->ip_src;
-  ip->ip_sum = 0;
-  ip->ip_sum = cksum(ip, sizeof(sr_ip_hdr_t));
-
-  /* ICMP: type/code + original IP header and first 8 bytes of payload */
-  icmp->icmp_type = type;
-  icmp->icmp_code = code;
-  icmp->unused    = 0;
-  icmp->next_mtu  = 0;
-  copy_len = (olen < ICMP_DATA_SIZE) ? olen : ICMP_DATA_SIZE;
-  memcpy(icmp->data, oip, copy_len);
-  icmp->icmp_sum = 0;
-  icmp->icmp_sum = cksum(icmp, sizeof(sr_icmp_t3_hdr_t));
-
-  queue_for_next_hop(sr, buf, out_len, rt);
   free(buf);
 }
 
@@ -381,19 +291,20 @@ static void handle_ip(struct sr_instance *sr, uint8_t *packet,
   {
     struct sr_rt *rt;
     struct sr_if *out_if;
+    struct sr_arpreq *req;
     uint8_t *copy;
     unsigned int out_len;
     sr_ethernet_hdr_t *eth;
     sr_ip_hdr_t *cip;
 
     if (ip->ip_ttl <= 1) {
-      sr_send_icmp_error(sr, packet, 11, 0);   /* time exceeded */
+      /* Phase 4: send ICMP time exceeded */
       return;
     }
 
     rt = rt_lookup_exact(sr, ip->ip_dst);
     if (!rt) {
-      sr_send_icmp_error(sr, packet, 3, 0);    /* net unreachable */
+      /* Phase 4: send ICMP net unreachable */
       return;
     }
     out_if = sr_get_interface(sr, rt->interface);
@@ -414,7 +325,17 @@ static void handle_ip(struct sr_instance *sr, uint8_t *packet,
     /* Source MAC is known now; destination MAC is filled on ARP reply */
     memcpy(eth->ether_shost, out_if->addr, ETHER_ADDR_LEN);
 
-    queue_for_next_hop(sr, copy, out_len, rt);
+    pthread_mutex_lock(&(sr->cache.lock));
+    req = sr_arpcache_queuereq(&(sr->cache), rt->gw.s_addr,
+                               copy, out_len, rt->interface);
+    if (req && req->times_sent == 0) {
+      /* New request: ask right away instead of waiting for the sweep */
+      sr_send_arp_request(sr, rt->gw.s_addr, rt->interface);
+      req->sent = time(NULL);
+      req->times_sent = 1;
+    }
+    pthread_mutex_unlock(&(sr->cache.lock));
+
     free(copy);   /* queuereq made its own copy */
   }
 }

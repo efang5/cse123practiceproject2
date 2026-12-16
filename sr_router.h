@@ -69,8 +69,6 @@ void sr_init(struct sr_instance* );
 void sr_handlepacket(struct sr_instance* , uint8_t * , unsigned int , char* );
 void sr_send_arp_request(struct sr_instance *sr, uint32_t target_ip,
                          const char *iface_name);
-void sr_send_icmp_error(struct sr_instance *sr, uint8_t *orig_frame,
-                        uint8_t type, uint8_t code);
 
 /* -- sr_if.c -- */
 void sr_add_interface(struct sr_instance* , const char* );
